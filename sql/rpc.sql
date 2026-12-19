@@ -1,0 +1,795 @@
+-- ------------------------------------------------------------------------------------------------------------------------------------------
+-- FUNCIONES RPC
+-- ------------------------------------------------------------------------------------------------------------------------------------------
+
+-- Función para actualizar su propio perfil
+create or replace function actualizar_perfil_usuario_propio(
+  p_email varchar default null,
+  p_dias_obligatorios varchar default null,
+  p_turno text default null,
+  p_clases_horarios text default null
+)
+returns usuarios
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid = auth.uid();
+  v_actual usuarios%rowtype;
+  v_resultado usuarios%rowtype;
+begin
+  if v_uid is null then 
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if es_admin() then 
+    raise exception 'Para "administradores" modifica el usuario mediante el flujo de administrador';
+  end if;
+
+  select * into v_actual from usuarios where id = v_uid;
+  if not found then
+    raise exception 'Perfil de usuario no encontrado';
+  end if;
+
+  if p_turno is not null and p_turno not in ('matutino', 'vespertino', 'mixto') then 
+    raise exception 'Turno no válido, tiene que estar entre "matutino", "vespertino" o "mixto"';
+  end if;
+
+  update usuarios
+  set
+    email = coalesce(p_email, v_actual.email),
+    dias_obligatorios = coalesce(p_dias_obligatorios, v_actual.dias_obligatorios),
+    turno = coalesce(p_turno, v_actual.turno),
+    clases_horarios = coalesce(p_clases_horarios, v_actual.clases_horarios)
+  where id = v_uid
+  returning * into v_resultado;
+
+  return v_resultado;
+end;
+$$;
+
+-- Función para que un profesor actualice su clase
+create or replace function actualizar_clase_profesor(
+  p_clase_id uuid,
+  p_profesor_id uuid,
+  p_ayudante_profesor_id uuid,
+  p_estudiantes_ids uuid[]
+)
+returns clases
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid = auth.uid();
+  v_resultado clases%rowtype;
+begin
+  if v_uid is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if obtener_rol() <> 'profesor' then
+    raise exception 'Solo un profesor puede ejecutar esta acción';
+  end if;
+
+  -- Un profesor solo puede dar de baja su clase, mas no reasignar el profesor (p_profesor_id debe ser null)
+  if p_profesor_id is distinct from v_uid and p_profesor_id is not null then
+    raise exception 'No se puede asignar otro profesor para la clase (solo dar de baja al profesor actual)';
+  end if;
+
+  update clases
+  set
+    profesor_id = p_profesor_id,
+    ayudante_profesor_id = p_ayudante_profesor_id,
+    estudiantes_ids = coalesce(p_estudiantes_ids, '{}')
+  where id = p_clase_id
+    and profesor_id = v_uid
+  returning * into v_resultado;
+
+  if not found then
+    raise exception 'Clase no encontrada o no eres el profesor asignado a la clase';
+  end if;
+
+  return v_resultado;
+end;
+$$;
+
+-- Función para acualizar el estatus de la asistencia
+create or replace function actualizar_estatus_asistencia_propia(
+  p_asistencia_id uuid,
+  p_estatus varchar
+)
+returns asistencia
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid = auth.uid();
+  v_resultado asistencia%rowtype;
+begin
+  if v_uid is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if p_estatus not in ('puntual', 'retardo', 'falta', 'justificacion') then
+    raise exception 'Estatus de asistencia no válido, tiene que estar entre "puntual", "retardo", "falta" o "justificacion"';
+  end if;
+
+  update asistencia
+  set estatus = p_estatus
+  where id = p_asistencia_id
+    and usuario_id = v_uid
+  returning * into v_resultado;
+
+  if not found then
+    raise exception 'Registro de asistencia no encontrado o no te pertenece';
+  end if;
+
+  return v_resultado;
+end;
+$$;
+
+-- Función para que 'profesor' y 'ayudante_profesor' puedan modificar el estatus y las observaciones de las asistencias de sus clases
+create or replace function actualizar_asistencia_docente_ayudante(
+  p_asistencia_id uuid,
+  p_estatus varchar,
+  p_observaciones text
+)
+returns asistencia
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid = auth.uid();
+  v_rol text = obtener_rol();
+  v_resultado asistencia%rowtype;
+begin
+  if v_uid is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if v_rol not in ('profesor', 'ayudante_profesor') then
+    raise exception 'No tienes permisos de profesor o ayudante';
+  end if;
+
+  if p_estatus not in ('puntual', 'retardo', 'falta', 'justificacion') then
+    raise exception 'Estatus de asistencia no válido, tiene que estar entre "puntual", "retardo", "falta" o "justificacion"';
+  end if;
+
+  update asistencia a
+  set
+    estatus = p_estatus,
+    observaciones = p_observaciones
+  from clases c
+  where a.id = p_asistencia_id
+    and c.id = a.clase_id
+    and (
+      c.profesor_id = v_uid
+      or c.ayudante_profesor_id = v_uid
+    )
+  returning a.* into v_resultado;
+
+  if not found then
+    raise exception 'Asistencia no encontrada o no pertenece a una de tus clases';
+  end if;
+
+  return v_resultado;
+end;
+$$;
+
+-- Función para que un 'estudiante' se inscriba a una clase
+create or replace function inscribirse_en_clase(p_clase_id uuid)
+returns clases
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_rol text := obtener_rol();
+  v_resultado clases%rowtype;
+begin
+  if v_uid is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if v_rol <> 'estudiante' then
+    raise exception 'Solo el rol "estudiante" puede inscribirse a clases por medio de esta función';
+  end if;
+
+  update clases
+  set estudiantes_ids = array_append(coalesce(estudiantes_ids, '{}'), v_uid)
+  where id = p_clase_id
+    and not (v_uid = any(coalesce(estudiantes_ids, '{}')))
+  returning * into v_resultado;
+
+  if not found then
+    raise exception 'No se encontró la clase o ya estas inscrito en ella';
+  end if;
+
+  return v_resultado;
+end;
+$$;
+
+-- Función para que un 'estudiante' se de de baja de una clase
+create or replace function dar_de_baja_clase(p_clase_id uuid)
+returns clases
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_rol text := obtener_rol();
+  v_resultado clases%rowtype;
+begin
+  if v_uid is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if v_rol <> 'estudiante' then
+    raise exception 'Solo el rol "estudiante" puede darse de baja de una clase por medio de esta función';
+  end if;
+
+  update clases
+  set estudiantes_ids = array_remove(coalesce(estudiantes_ids, '{}'), v_uid)
+  where id = p_clase_id
+    and (v_uid = any(coalesce(estudiantes_ids, '{}')))
+  returning * into v_resultado;
+
+  if not found then
+    raise exception 'No se encontró la clase o no estas inscrito en ella';
+  end if;
+
+  return v_resultado;
+end;
+$$;
+
+-- Función para que un 'ayudante_profesor' se retire de una clase
+create or replace function dar_de_baja_clase_ayudante(p_clase_id uuid)
+returns clases
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_rol text := obtener_rol();
+  v_resultado clases%rowtype;
+begin
+  if v_uid is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if v_rol <> 'ayudante_profesor' then
+    raise exception 'Solo el rol "ayudante_profesor" puede darse de baja de una clase por medio de esta función';
+  end if;
+
+  update clases
+  set ayudante_profesor_id = null
+  where id = p_clase_id
+    and v_uid = ayudante_profesor_id
+  returning * into v_resultado;
+
+  if not found then
+    raise exception 'No se encontró la clase o no estas inscrito en ella';
+  end if;
+
+  return v_resultado;
+end;
+$$;
+
+-- Función para que un 'profesor' abra la inicialice la lista de la clase
+create or replace function inicializar_lista_clase(p_clase_id uuid, p_fecha date default (now() at time zone 'America/Mexico_City')::date)
+returns setof asistencia
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_rol text := obtener_rol();
+  v_es_admin boolean := es_admin();
+  v_clase clases%rowtype;
+  v_es_laborable boolean;
+  v_now_cdmx timestamp := now() at time zone 'America/Mexico_City';
+  v_hora_cdmx time := v_now_cdmx::time;
+  v_dia text;
+  v_dia_coincide boolean;
+  v_margen interval := '15 minutes';
+begin
+  if v_uid is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if not coalesce(v_es_admin, false) and v_rol not in ('profesor', 'ayudante_profesor') then
+    raise exception 'Solo los roles "profesor", "ayudante_profesor" o ''administrador'' pueden inicializar la lista';
+  end if;
+
+  -- Obtenemos la clase correspondiente a la fecha y al ID proporcionado
+  select *
+  into v_clase
+  from clases
+  where id = p_clase_id;
+
+  if not found then
+    raise exception 'No se encontró la clase';
+  end if;
+
+  -- Checamos si el docente tiene permiso para inicializar la lista de esta clase
+  if not coalesce(v_es_admin, false) 
+  and v_clase.profesor_id is distinct from v_uid
+  and v_clase.ayudante_profesor_id is distinct from v_uid
+  then
+    raise exception 'No se tienen los permisos necesarios para inicializar la lista de esta clase';
+  end if;
+
+  -- Verificamos que la fecha sea de un día laborable
+  select es_laborable into v_es_laborable
+  from calendario
+  where fecha = p_fecha;
+
+  if not found or not coalesce(v_es_laborable, false) then
+    raise exception 'La fecha proporcionada % no es un día laborable', p_fecha;
+  end if;
+
+  -- Convertimos la fecha proporcionada a día de la semana
+  v_dia := case extract(isodow from p_fecha)
+    when 1 then 'lun'
+    when 2 then 'mar'
+    when 3 then 'mie'
+    when 4 then 'jue'
+    when 5 then 'vie'
+    when 6 then 'sab'
+    when 7 then 'dom'
+  end;
+
+  -- Verificamos que la fecha proporcionada corresponda a uno de los días de clase establecidos para la clase
+  select exists (
+    select 1
+    from unnest(string_to_array(v_clase.dias_clase, ',')) as dia
+    where replace(lower(trim(dia)), 'é', 'e') like (v_dia || '%')
+  )
+  into v_dia_coincide;
+
+  if not coalesce(v_dia_coincide, false) then
+    raise exception 'La fecha proporcionada % no coincide con los días de clase %', p_fecha, v_clase.dias_clase;
+  end if;
+
+  -- Checamos si la ventana horaria de la clase coincide con la hora
+  if p_fecha = v_hora_cdmx::date then
+    if v_hora_cdmx < v_clase.hora_inicio - v_margen
+    or v_hora_cdmx > v_clase.hora_final then
+      raise exception 'La hora proporcionada % no coincide con la ventana horaria de la clase (% - %)', v_hora_cdmx, v_clase.hora_inicio, v_clase.hora_final;
+    end if;
+  end if;
+
+  -- Se Verifica que existan estudiantes para la clase
+  if coalesce(array_length(v_clase.estudiantes_ids, 1), 0) = 0 then
+    raise exception 'No existen estudiantes inscritos para la clase % para iniciar la lista', v_clase.id;
+  end if;
+
+  -- Realizamos un registro de asistencia para cada estudiante de la clase inicializado como 'falta'
+  insert into asistencia (
+    usuario_id, 
+    clase_id, 
+    fecha, 
+    estatus
+    )
+    select 
+    estudiante_id,
+    p_clase.id,
+    p_fecha,
+    'falta'
+    from unnest(v_clase.estudiantes_ids) as estudiante_id
+    on conflict (usuario_id, clase_id, fecha) do nothing;
+
+  -- Retornamos las filas de asistencia recién insertadas o existentes para la clase y fecha proporcionadas
+    return query
+    select *
+    from asistencia
+    where clase_id = v_clase.id
+      and fecha = p_fecha;
+    order by registro_en asc;
+end;
+$$;
+
+
+-- ------------------------------------------------------------------------------------------------------------------------------------------
+-- FUNCIONES DE UTILIDAD
+-- ------------------------------------------------------------------------------------------------------------------------------------------
+
+-- Función para actualizar las clases de los usuarios cuando se realice una operación sobre ellas (dar de alta o de baja una)
+create or replace function sincronizar_horario_usuario(p_usuario_id uuid)
+returns void
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_rol text;
+  v_horarios text;
+  v_dias text;
+begin
+  if p_usuario_id is null then
+    return;
+  end if;
+
+  select rol into v_rol
+  from usuarios
+  where id = p_usuario_id;
+
+  -- Si no existe o es administrador, no sobreescribir sus días/horarios
+  if not found or v_rol = 'administrador' then
+    return;
+  end if;
+
+  -- Obtener los horarios de clase formateados para 'profesor', 'ayudante_profesor' o cualquier 'estudiante'
+  select string_agg(
+    clave || ' (' || dias_clase || ' ' || to_char(hora_inicio, 'HH24:MI') || '-' || to_char(hora_final, 'HH24:MI') || ')',
+    ' | '
+    order by clave
+  )
+  into v_horarios
+  from clases
+  where profesor_id = p_usuario_id
+    or ayudante_profesor_id = p_usuario_id
+    or p_usuario_id = any(estudiantes_ids);
+
+  -- Obtener los dias obligatorios formateados para 'profesor', 'ayudante_profesor' o cualquier 'estudiante'
+  select string_agg(distinct trim(dia), ',' order by trim(dia))
+  into v_dias
+  from clases c,
+    unnest(string_to_array(c.dias_clase, ',')) as dia
+  where c.profesor_id = p_usuario_id
+    or c.ayudante_profesor_id = p_usuario_id
+    or p_usuario_id = any(c.estudiantes_ids);
+
+  update usuarios
+  set
+    clases_horarios = v_horarios,
+    dias_obligatorios = v_dias
+  where id = p_usuario_id;
+end;
+$$;
+
+-- ------------------------------------------------------------------------------------------------------------------------------------------
+-- FUNCIONES TRIGGER
+-- ------------------------------------------------------------------------------------------------------------------------------------------
+
+-- Función trigger que va a disparar 'sincronizar_horario_usuario' cada vez que alguno de los campos interesados en clases se actualiza
+create or replace function trg_sincronizar_horarios_clase()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid;
+  v_afectados uuid[] := '{}';
+begin
+  -- Checamos si la operación es 'UPDATE' o 'DELETE' y recuperamos los usuarios perdidos ('old')
+  if tg_op in ('UPDATE', 'DELETE') then
+    if old.profesor_id is not null then
+      v_afectados := array_append(v_afectados, old.profesor_id);
+    end if;
+    if old.ayudante_profesor_id is not null then
+      v_afectados := array_append(v_afectados, old.ayudante_profesor_id);
+    end if;
+    v_afectados := v_afectados || coalesce(old.estudiantes_ids, '{}');
+  end if;
+
+  -- Checamos si la operación es 'INSERT' o 'UPDATE' y recuperamos los usuarios agregados ('new')
+  if tg_op in ('INSERT', 'UPDATE') then
+    if new.profesor_id is not null then
+      v_afectados := array_append(v_afectados, new.profesor_id);
+    end if;
+    if new.ayudante_profesor_id is not null then
+      v_afectados := array_append(v_afectados, new.ayudante_profesor_id);
+    end if;
+    v_afectados := v_afectados || coalesce(new.estudiantes_ids, '{}');
+  end if;
+
+  -- Recalculamos el horario para todos los usuarios afectados
+  for v_uid in
+    select distinct unnest(v_afectados)
+  loop
+    perform sincronizar_horario_usuario(v_uid);
+  end loop;
+
+  return coalesce(new, old);
+end;
+$$;
+
+drop trigger if exists trg_clases_sincronizar_horarios on clases;
+
+-- Creamos el trigger para que acceda a clases
+create trigger trg_clases_sincronizar_horarios
+after insert or update of profesor_id, ayudante_profesor_id, estudiantes_ids, dias_clase, hora_inicio, hora_final, clave
+or delete on clases
+for each row
+execute function trg_sincronizar_horarios_clase();
+
+
+
+-- Función trigger que da permisos de modificación para 'usuarios'
+create or replace function trg_before_update_usuarios()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_es_admin boolean := es_admin();
+begin
+  -- No se debe poder cambiar id ni creado_en
+  if new.id is distinct from old.id
+     or new.creado_en is distinct from old.creado_en then
+    raise exception 'No es posible modificar id ni creado_en para la tabla usuarios';
+  end if;
+
+  -- Si no es administrador, no puede alterar nombre, apellidos, rol ni area_division
+  if not coalesce(v_es_admin, false) and auth.uid() is not null then
+    if new.nombre is distinct from old.nombre
+       or new.apellido_paterno is distinct from old.apellido_paterno
+       or new.apellido_materno is distinct from old.apellido_materno
+       or new.rol is distinct from old.rol
+       or new.area_division is distinct from old.area_division then
+      raise exception 'Solo un administrador puede modificar nombre, apellidos, rol o area_division';
+    end if;
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_usuarios_before_update on usuarios;
+
+-- Creamos el trigger para que acceda a usuarios
+create trigger trg_usuarios_before_update
+before update on usuarios
+for each row
+execute function trg_before_update_usuarios();
+
+
+
+-- Función trigger que da permisos de modificación para 'calendario'
+create or replace function trg_before_update_calendario()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_es_admin boolean := es_admin();
+begin
+  -- No se debe poder cambiar id ni fecha
+  if new.id is distinct from old.id
+     or new.fecha is distinct from old.fecha then
+    raise exception 'No es posible modificar id ni fecha para la tabla calendario';
+  end if;
+
+  -- Si no es administrador, no puede alterar nada
+  if (new.tipo_dia is distinct from old.tipo_dia
+      or new.es_laborable is distinct from old.es_laborable)
+     and not coalesce(v_es_admin, false)
+     and auth.uid() is not null then
+      raise exception 'Solo un administrador puede modificar la tabla calendario';
+  end if;
+
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_calendario_before_update on calendario;
+
+-- Creamos el trigger para que acceda a calendario
+create trigger trg_calendario_before_update
+before update on calendario
+for each row
+execute function trg_before_update_calendario();
+
+
+
+-- Función trigger que da permisos de modificación para 'clases'
+create or replace function trg_before_update_clases()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_rol text := obtener_rol();
+  v_es_admin boolean := es_admin();
+  v_old_sin_uid uuid[];
+  v_new_sin_uid uuid[];
+begin
+  -- No se debe poder cambiar id
+  if new.id is distinct from old.id then
+    raise exception 'No es posible modificar id para la tabla clases';
+  end if;
+
+  -- Restricciones administrador (puede cambiar todo)
+  if v_uid is null or coalesce(v_es_admin, false) then
+    return new;
+  end if;
+
+  -- Restricciones Profesor (puede darse de baja y modificar estudiantes_ids)
+  if v_rol = 'profesor' and old.profesor_id = v_uid then
+    if new.nombre is distinct from old.nombre
+    or new.clave is distinct from old.clave
+    or new.ayudante_profesor_id is distinct from old.ayudante_profesor_id
+    or new.dias_clase is distinct from old.dias_clase
+    or new.hora_inicio is distinct from old.hora_inicio
+    or new.hora_final is distinct from old.hora_final then
+      raise exception 'El rol "profesor" solo puede darse de baja o modificar estudiantes_ids';
+    end if;
+
+    -- Solo puede darse de baja mas no asignar un nuevo profesor
+    if new.profesor_id is distinct from old.profesor_id and new.profesor_id is not null then
+      raise exception 'El rol "profesor" solo puede darse de baja mas no asignar a un nuevo profesor';
+    end if;
+
+    return new;
+  end if;
+
+  -- Restricciones ayudante profesor (puede darse de baja)
+  if v_rol = 'ayudante_profesor' and old.ayudante_profesor_id = v_uid then
+    if new.nombre is distinct from old.nombre
+    or new.clave is distinct from old.clave
+    or new.profesor_id is distinct from old.profesor_id
+    or new.dias_clase is distinct from old.dias_clase
+    or new.hora_inicio is distinct from old.hora_inicio
+    or new.hora_final is distinct from old.hora_final
+    or new.estudiantes_ids is distinct from old.estudiantes_ids then
+      raise exception 'El rol "ayudante_profesor" solo puede darse de baja';
+    end if;
+
+    -- Solo puede darse de baja mas no asignar un nuevo profesor
+    if new.ayudante_profesor_id is distinct from old.ayudante_profesor_id and new.ayudante_profesor_id is not null then
+      raise exception 'El rol "ayudante_profesor" solo puede darse de baja mas no asignar a un nuevo ayudante para el profesor';
+    end if;
+
+    return new;
+  end if;
+
+  -- Restricciones estudiantes (puede inscribirse o darse de baja de una clase)
+  if v_rol = 'estudiante' then
+    if new.nombre is distinct from old.nombre
+    or new.clave is distinct from old.clave
+    or new.profesor_id is distinct from old.profesor_id
+    or new.ayudante_profesor_id is distinct from old.ayudante_profesor_id
+    or new.dias_clase is distinct from old.dias_clase
+    or new.hora_inicio is distinct from old.hora_inicio
+    or new.hora_final is distinct from old.hora_final then
+      raise exception 'El rol "estudiante" solo puede inscribirse o darse de baja';
+    end if;
+
+    v_old_sin_uid := array_remove(coalesce(old.estudiantes_ids, '{}'), v_uid);
+    v_new_sin_uid := array_remove(coalesce(new.estudiantes_ids, '{}'), v_uid);
+
+    -- No se puede modificar algún otro estudiante de la lista
+    if  v_old_sin_uid is distinct from v_new_sin_uid then
+      raise exception 'El rol "estudiante" no puede modificar a otros estudiantes de la clase';
+    end if;
+
+    -- Solo puede haber agregado su propio v_uid (no puede mantenerse en el viejo y nuevo o no estar en ninguno de ellos)
+    if (v_uid = any(coalesce(old.estudiantes_ids, '{}')) and v_uid = any(coalesce(new.estudiantes_ids, '{}')))
+      or (not v_uid = any(coalesce(old.estudiantes_ids, '{}')) and not v_uid = any(coalesce(new.estudiantes_ids, '{}'))) then
+      raise exception 'El rol "estudiante" solo puede darse inscribirse o darse de baja en una clase';
+    end if;
+
+    return new;
+  end if;
+
+  raise exception 'No se tienen permisos para realizar esta operación';
+end;
+$$;
+
+drop trigger if exists trg_clases_before_update on clases;
+
+-- Creamos el trigger para que acceda a clases
+create trigger trg_clases_before_update
+before update on clases
+for each row
+execute function trg_before_update_clases();
+
+
+
+-- Función trigger que da permisos de modificación para 'asistencia'
+create function trg_before_update_asistencia()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_rol text := obtener_rol();
+  v_es_admin boolean := es_admin();
+  v_es_docente boolean := false;
+begin
+  -- No se permite cambiar el estatus a un estatus no establecido ('puntual', 'retardo', 'falta', 'justificacion')
+  if new.estatus is null or new.estatus not in ('puntual', 'retardo', 'falta', 'justificacion') then
+    raise exception 'Estatus "%" no permitido para asistencia, debe estar entre puntual, retardo, falta, justificacion', new.estatus;
+  end if;
+
+  -- Ninguna de estas columnas debe poderse modificar
+  if new.id is distinct from old.id
+    or new.usuario_id is distinct from old.usuario_id
+    or new.clase_id is distinct from old.clase_id
+    or new.fecha is distinct from old.fecha
+    or new.registro_en is distinct from old.registro_en then
+    raise exception 'No se permite modificar las columnas id, usuario_id, clase_id, fecha o registro_en en asistencia';
+  end if;
+
+  -- Restricciones administrador (puede cambiar todo)
+  if v_uid is null or coalesce(v_es_admin, false) then
+    return new;
+  end if;
+
+  -- Restricciones docente (puede cambiarlo todo siempre y cuando sea el docente de la clase)
+  if v_rol in ('profesor', 'ayudante_profesor') then
+    select exists(
+      select 1
+      from clases c
+      where c.id = old.clase_id
+        and (
+            c.profesor_id = v_uid
+            or c.ayudante_profesor_id = v_uid
+        )
+    ) into v_es_docente;
+
+    if not v_es_docente then
+      raise exception 'Solo se pueden modificar las asistencias de las clases donde se es profesor o ayudante de profesor';
+    end if;
+
+    return new;
+  end if;
+
+  -- Restricciones estudiante (solo puede cambiar su propia asistencia y marcarla como 'puntual' o 'retardo')
+  if v_rol = 'estudiante' then
+
+    -- Verificamos que el estudiante solo pueda modificar su propia asistencia
+    if old.usuario_id is distinct from v_uid then
+      raise exception 'Un estudiante solo puede modificar su propia asistencia';
+    end if;
+
+    -- Aseguramos que no se hayan modificado las observaciones
+    if new.observaciones is distinct from old.observaciones then
+      raise exception 'Los estudiantes no pueden modificar las observaciones de su asistencia';
+    end if;
+
+    -- Verificamos que el estudiante solo pueda cambiar el estatus a 'puntual' o 'retardo'
+    if new.estatus not in ('puntual', 'retardo') then
+      raise exception 'Los estudiantes solo pueden marcar su asistencia como puntual o retardo';
+    end if;
+
+    return new;
+  end if;
+
+  -- Si no es ninguno de los roles no se puede modificar la asistencia
+  raise exception 'No tiene permisos para modificar la asistencia';
+end;
+$$;
+
+-- Creamos el trigger para que acceda a asistencia
+create trigger trg_asistencia_before_update
+before update on asistencia
+for each row
+execute function trg_before_update_asistencia();
+
+
+-- Se dan permisos para usar las funciones a los usuarios autenticados
+grant execute on function actualizar_perfil_usuario_propio(varchar, varchar, text, text) to authenticated;
+grant execute on function actualizar_clase_profesor(uuid, uuid, uuid, uuid[]) to authenticated;
+grant execute on function actualizar_estatus_asistencia_propia(uuid, varchar) to authenticated;
+grant execute on function actualizar_asistencia_docente_ayudante(uuid, varchar, text) to authenticated;
+grant execute on function inscribirse_en_clase(uuid) to authenticated;
+grant execute on function dar_de_baja_clase(uuid) to authenticated;
+grant execute on function dar_de_baja_clase_ayudante(uuid) to authenticated;
+grant execute on function inicializar_lista_clase(uuid, date) to authenticated;
