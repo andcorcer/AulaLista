@@ -24,7 +24,7 @@ insert into usuarios (
   'Administración General',
   null
 from auth.users au
-where lower(au.email) = 'administrador@test.com'
+where lower(au.email) = 'andcorcer2006@gmail.com'
 on conflict (id) do nothing;
 
 -- Tabla del Calendario 

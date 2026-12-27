@@ -18,8 +18,12 @@
 -- inicializar_asistencia_docentes: Permite al administrador o a un cron diario inicializar la asistencia de los docentes para un día específico del calendario académico.
 -- actualizar_usuario: Permite a un administrador actualizar los detalles de un usuario específico, incluyendo nombre, apellidos, número de empleado, rol, días obligatorios, turno y área/división.
 -- consultar_asistencias_propias: Permite a un usuario autenticado consultar sus propias asistencias dentro de un rango de fechas, con opción de buscar por estatus y clase.
+-- resumen_asistencias_propias: Permite a un usuario autenticado obtener un resumen de sus asistencias dentro de un rango de fechas, con opción de búsqueda por clase y estatus.
 -- consultar_asistencias_clase: Permite a un usuario autenticado consultar las asistencias de una clase específica dentro de un rango de fechas, con opción de búsqueda por nombre, número de empleado o email.
+-- resumen_asistencias_clase: Permite a un usuario autenticado obtener un resumen de las asistencias de una clase específica dentro de un rango de fechas, con opción de búsqueda por nombre, número de empleado o email.
 -- consultar_asistencias_admin: Permite a un usuario autenticado (administrador) consultar las asistencias de todas las clases dentro de un rango de fechas, con opción de búsqueda por nombre, número de empleado, email, clase, y filtrado por docente o ayudante.
+-- resumen_asistencias_admin: Permite a un usuario autenticado (administrador) obtener un resumen de las asistencias de todas las clases dentro de un rango de fechas, con opción de búsqueda por nombre, número de empleado, email, clase, y filtrado por docente o ayudante.
+-- consultar_usuarios_criticos: Permite a un usuario autenticado (administrador o docente) consultar los usuarios que presentan incidencias críticas en sus asistencias, dentro de un márgen de fechas y con una búsqueda de un número dado de faltas.
 
 
 
@@ -69,7 +73,7 @@ end;
 $$;
 
 -- Se dan permisos para que los usuarios autenticados puedan ejecutar la función actualizar_perfil_usuario_propio
-grant execute on function actualizar_perfil_usuario_propio(varchar, varchar, text, text) to authenticated;
+grant execute on function actualizar_perfil_usuario_propio(varchar, text, text) to authenticated;
 
 
 
@@ -458,13 +462,13 @@ grant execute on function inicializar_lista_clase(uuid, date) to authenticated;
 
 -- Función para crear una nueva clase en el sistema (administrador)
 create or replace function crear_clase(
-  p_profesor_id uuid default null,
-  p_ayudante_profesor_id uuid default null,
   p_clave varchar,
   p_nombre varchar,
   p_dias_clase text,
   p_hora_inicio time,
-  p_hora_final time
+  p_hora_final time,
+  p_profesor_id uuid default null,
+  p_ayudante_profesor_id uuid default null
 )
 returns clases
 language plpgsql
@@ -533,7 +537,7 @@ end;
 $$;
 
 -- Se dan permisos para que los usuarios autenticados puedan ejecutar la función crear_clase
-grant execute on function crear_clase(uuid, uuid, varchar, varchar, text, time, time) to authenticated;
+grant execute on function crear_clase(varchar, varchar, text, time, time, uuid, uuid) to authenticated;
 
 
 
@@ -637,7 +641,7 @@ begin
   select
     count(*),
     count(*) filter (where trim(dia) in ('Lun', 'Mar', 'Mie', 'Jue', 'Vie', 'Sab', 'Dom')),
-    string_agg(trim(dia), ',' order by trim(dia)) as dias_validos
+    string_agg(distinct trim(dia), ',' order by array_position(array['Lun', 'Mar', 'Mie', 'Jue', 'Vie', 'Sab', 'Dom'], trim(dia))) filter (where trim(dia) in ('Lun', 'Mar', 'Mie', 'Jue', 'Vie', 'Sab', 'Dom')) as dias_validos
     into v_dias_totales,
     v_dias_validos,
     v_nuevos_dias
@@ -831,7 +835,7 @@ begin
   end if;
 
   -- Obtenemos el estatus del día de la fecha proporcionada en el calendario
-  select *
+  select es_laborable
   into v_es_laborable
   from calendario
   where fecha = p_fecha;
@@ -887,7 +891,6 @@ security definer
 set search_path = public
 as $$
 declare
-  v_uid uuid := auth.uid();
   v_actual usuarios%rowtype;
   v_rol_nuevo varchar;
   v_turno_nuevo varchar;
@@ -1004,6 +1007,60 @@ grant execute on function consultar_asistencias_propias(date, date, uuid, varcha
 
 
 
+-- Función para consultar los números o resumenes generalizados de la función consultar_asistencias_propias
+create or replace function resumen_asistencias_propias(
+  p_fecha_inicio date default null,
+  p_fecha_fin date default null,
+  p_clase_id uuid default null
+)
+returns table (
+  total_registros bigint,
+  puntuales bigint,
+  porcentaje_asistencias numeric(5, 2),
+  faltas bigint,
+  porcentaje_faltas numeric(5, 2),
+  retardos bigint,
+  justificaciones bigint
+)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_rol text := obtener_rol();
+begin
+  if auth.uid() is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if v_rol = 'administrador' then
+    return;
+  end if;
+
+  return query
+  select 
+    count(*) as total_registros,
+    count(*) filter (where a.estatus = 'puntual') as puntuales,
+    round(100.0 * count(*) filter (where a.estatus in ('puntual', 'retardo', 'justificacion')) / nullif(count(*), 0), 2) as porcentaje_asistencias,
+    count(*) filter (where a.estatus = 'falta') as faltas,
+    round(100.0 * count(*) filter (where a.estatus = 'falta') / nullif(count(*), 0), 2) as porcentaje_faltas,
+    count(*) filter (where a.estatus = 'retardo') as retardos,
+    count(*) filter (where a.estatus = 'justificacion') as justificaciones
+  from asistencia a
+  where a.usuario_id = v_uid
+    and (p_fecha_inicio is null or a.fecha >= p_fecha_inicio)
+    and (p_fecha_fin is null or a.fecha <= p_fecha_fin)
+    and (p_clase_id is null or a.clase_id = p_clase_id)
+  ;
+end;
+$$;
+
+-- Se dan permisos para que los usuarios autenticados puedan ejecutar la función resumen_asistencias_propias
+grant execute on function resumen_asistencias_propias(date, date, uuid) to authenticated;
+
+
+
 -- Función para consultar las asistencias de una clase con filtros de búsqueda
 create or replace function consultar_asistencias_clase(
   p_fecha_inicio date default null,
@@ -1036,6 +1093,10 @@ declare
 begin
   if auth.uid() is null then
     raise exception 'Usuario no autenticado';
+  end if;
+  
+  if p_clase_id is null then
+    raise exception 'Debe proporcionar el ID de la clase';
   end if;
 
   select v_es_admin or 
@@ -1086,6 +1147,86 @@ grant execute on function consultar_asistencias_clase(date, date, uuid, varchar,
 
 
 
+-- Función para consultar los números o resumenes generalizados de la función consultar_asistencias_clase
+create or replace function resumen_asistencias_clase(
+  p_fecha_inicio date default null,
+  p_fecha_fin date default null,
+  p_clase_id uuid default null,
+  p_busqueda text default null
+)
+returns table (
+  total_registros bigint,
+  puntuales bigint,
+  porcentaje_asistencias numeric(5, 2),
+  faltas bigint,
+  porcentaje_faltas numeric(5, 2),
+  retardos bigint,
+  justificaciones bigint
+)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_rol text := obtener_rol();
+  v_es_admin boolean := es_admin();
+  v_autorizado boolean;
+  v_busqueda text := nullif(trim(p_busqueda), '');
+begin
+  if auth.uid() is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if p_clase_id is null then
+    raise exception 'Debe proporcionar el ID de la clase';
+  end if;
+
+  select v_es_admin or 
+  (v_rol in ('profesor', 'ayudante_profesor')) and (c.profesor_id = v_uid or c.ayudante_profesor_id = v_uid)
+  into v_autorizado
+  from clases c
+  where c.id = p_clase_id;
+
+  if not found then 
+    raise exception 'No se encontró la clase proporcionada';
+  end if;
+
+  if not coalesce(v_autorizado, false) then
+    raise exception 'No está autorizado para consultar las asistencias de esta clase';
+  end if;
+
+  return query
+  select 
+    count(*) as total_registros,
+    count(*) filter (where a.estatus = 'puntual') as puntuales,
+    round(100.0 * count(*) filter (where a.estatus in ('puntual', 'retardo', 'justificacion')) / nullif(count(*), 0), 2) as porcentaje_asistencias,
+    count(*) filter (where a.estatus = 'falta') as faltas,
+    round(100.0 * count(*) filter (where a.estatus = 'falta') / nullif(count(*), 0), 2) as porcentaje_faltas,
+    count(*) filter (where a.estatus = 'retardo') as retardos,
+    count(*) filter (where a.estatus = 'justificacion') as justificaciones
+  from asistencia a
+  join usuarios u on u.id = a.usuario_id
+  where a.clase_id = p_clase_id
+    and (p_fecha_inicio is null or a.fecha >= p_fecha_inicio)
+    and (p_fecha_fin is null or a.fecha <= p_fecha_fin)
+    and (
+      v_busqueda is null
+      or unaccent(u.nombre) ilike '%' || unaccent(v_busqueda) || '%'
+      or unaccent(coalesce(u.apellido_paterno, '')) ilike '%' || unaccent(v_busqueda) || '%'
+      or unaccent(coalesce(u.apellido_materno, '')) ilike '%' || unaccent(v_busqueda) || '%'
+      or u.numero_empleado ilike '%' || v_busqueda || '%'
+      or u.email ilike '%' || v_busqueda || '%'
+    )
+  ;
+end;
+$$;
+
+-- Se dan permisos para que los usuarios autenticados puedan ejecutar la función resumen_asistencias_clase
+grant execute on function resumen_asistencias_clase(date, date, uuid, text) to authenticated;
+
+
+
 -- Función para consultar todas las asistencias
 create or replace function consultar_asistencias_admin(
   p_fecha_inicio date default null,
@@ -1111,7 +1252,7 @@ returns table (
   fecha date,
   estatus varchar,
   observaciones text,
-  registro_en timestamptz,
+  registro_en timestamptz
 )
 language plpgsql
 security definer
@@ -1139,8 +1280,8 @@ begin
     u.id as usuario_id,
     trim(concat_ws(' ', u.nombre, u.apellido_paterno, u.apellido_materno)) as nombre_completo,
     u.numero_empleado,
-    u.rol,
     u.area_division,
+    u.rol,
     a.clase_id,
     c.clave as clase_clave,
     c.nombre as clase_nombre,
@@ -1179,7 +1320,89 @@ end;
 $$;
 
 -- Se dan permisos para que los usuarios autenticados puedan ejecutar la función consultar_asistencias_admin
-grant execute on function consultar_asistencias_admin(date, date, varchar, varchar, varchar, text, uuid, boolean) to authenticated;
+grant execute on function consultar_asistencias_admin(date, date, varchar, varchar, varchar, text, uuid, boolean, boolean) to authenticated;
+
+
+
+-- Función para consultar los números o resumenes generalizados de la función consultar_asistencias_admin
+create or replace function resumen_asistencias_admin(
+  p_fecha_inicio date default null,
+  p_fecha_fin date default null,
+  p_rol varchar default null,
+  p_area_division varchar default null,
+  p_busqueda text default null,
+  p_clase_id uuid default null,
+  p_solo_docente boolean default false,
+  p_solo_estudiante boolean default false
+)
+returns table (
+  total_registros bigint,
+  puntuales bigint,
+  porcentaje_asistencias numeric(5, 2),
+  faltas bigint,
+  porcentaje_faltas numeric(5, 2),
+  retardos bigint,
+  justificaciones bigint
+)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_busqueda text := nullif(trim(p_busqueda), '');
+begin
+  if auth.uid() is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if not coalesce(es_admin(), false) then
+    raise exception 'Solo el rol "administrador" puede realizar esta consulta';
+  end if;
+
+  if p_solo_docente and p_solo_estudiante then 
+    raise exception 'No se puede filtrar simultáneamente solo docentes y solo estudiantes';
+  end if;
+
+  return query
+  select 
+    count(*) as total_registros,
+    count(*) filter (where a.estatus = 'puntual') as puntuales,
+    round(100.0 * count(*) filter (where a.estatus in ('puntual', 'retardo', 'justificacion')) / nullif(count(*), 0), 2) as porcentaje_asistencias,
+    count(*) filter (where a.estatus = 'falta') as faltas,
+    round(100.0 * count(*) filter (where a.estatus = 'falta') / nullif(count(*), 0), 2) as porcentaje_faltas,
+    count(*) filter (where a.estatus = 'retardo') as retardos,
+    count(*) filter (where a.estatus = 'justificacion') as justificaciones
+  from asistencia a
+  join usuarios u on u.id = a.usuario_id
+  left join clases c on c.id = a.clase_id
+  where (p_rol is null or p_rol = u.rol)
+    and (p_area_division is null or p_area_division = u.area_division)
+    and (p_fecha_inicio is null or a.fecha >= p_fecha_inicio)
+    and (p_fecha_fin is null or a.fecha <= p_fecha_fin)
+    and (
+      (p_solo_docente and a.clase_id is null)
+      or (not p_solo_docente and (p_clase_id is null or p_clase_id = a.clase_id))
+    )
+    and (
+      (p_solo_estudiante and a.clase_id is not null)
+      or (not p_solo_estudiante and (p_clase_id is null or p_clase_id = a.clase_id))
+    )
+    and (
+      v_busqueda is null
+      or unaccent(u.nombre) ilike '%' || unaccent(v_busqueda) || '%'
+      or unaccent(coalesce(u.apellido_paterno, '')) ilike '%' || unaccent(v_busqueda) || '%'
+      or unaccent(coalesce(u.apellido_materno, '')) ilike '%' || unaccent(v_busqueda) || '%'
+      or u.numero_empleado ilike '%' || v_busqueda || '%'
+      or u.email ilike '%' || v_busqueda || '%'
+      or c.clave ilike '%' || v_busqueda || '%'
+      or c.nombre ilike '%' || v_busqueda || '%'
+    );
+end;
+$$;
+
+-- Se dan permisos para que los usuarios autenticados puedan ejecutar la función resumen_asistencias_admin
+grant execute on function resumen_asistencias_admin(date, date, varchar, varchar, text, uuid, boolean, boolean) to authenticated;
 
 
 
@@ -1196,12 +1419,12 @@ returns table(
   numero_empleado varchar,
   rol varchar,
   area_division varchar,
-  total_registros int,
+  total_registros bigint,
   porcentaje_asistencias numeric(5, 2),
-  faltas int,
+  faltas bigint,
   porcentaje_faltas numeric(5, 2),
-  retardos int,
-  justificaciones int,
+  retardos bigint,
+  justificaciones bigint,
   ultima_falta date
 )
 language plpgsql

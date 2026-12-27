@@ -5,7 +5,7 @@ create extension if not exists pg_cron;
 select cron.schedule(
   'inicializar_asistencia_docentes',
   '0 12 * * *', -- Se ejecuta todos los días a las 6:00 hora de la Ciudad de México (UTC-6)
-  $$
+  $cron$
   do $$
   declare
     v_fecha date := (now() at time zone 'America/Mexico_City')::date;
@@ -16,9 +16,10 @@ select cron.schedule(
     from public.calendario
     where fecha = v_fecha;
 
-    if coalesce(v_es_laborable, false) then
-      perform public.inicializar_asistencia_docentes(v_fecha);
-    end if;
-  end;
-  $$
-);
+      if coalesce(v_es_laborable, false) then
+        perform public.inicializar_asistencia_docentes(v_fecha);
+      end if;
+    end;
+    $$
+  $cron$
+  );
