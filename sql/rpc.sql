@@ -15,12 +15,16 @@
 -- actualizar_clase: Permite a un administrador actualizar los detalles de una clase específica, incluyendo profesor, ayudante y estudiantes.
 -- crear_dias_calendario: Permite a un administrador crear los días del calendario académico dentro de un rango dado.
 -- modificar_dia_calendario: Permite a un administrador modificar un día específico del calendario académico.
+-- inicializar_asistencia_docentes: Permite al administrador o a un cron diario inicializar la asistencia de los docentes para un día específico del calendario académico.
+-- actualizar_usuario: Permite a un administrador actualizar los detalles de un usuario específico, incluyendo nombre, apellidos, número de empleado, rol, días obligatorios, turno y área/división.
+-- consultar_asistencias_propias: Permite a un usuario autenticado consultar sus propias asistencias dentro de un rango de fechas, con opción de buscar por estatus y clase.
+-- consultar_asistencias_clase: Permite a un usuario autenticado consultar las asistencias de una clase específica dentro de un rango de fechas, con opción de búsqueda por nombre, número de empleado o email.
+-- consultar_asistencias_admin: Permite a un usuario autenticado (administrador) consultar las asistencias de todas las clases dentro de un rango de fechas, con opción de búsqueda por nombre, número de empleado, email, clase, y filtrado por docente o ayudante.
 
 
 
 -- Función para actualizar su propio perfil
 create or replace function actualizar_perfil_usuario_propio(
-  p_email varchar default null,
   p_dias_obligatorios varchar default null,
   p_turno text default null,
   p_clases_horarios text default null
@@ -54,7 +58,6 @@ begin
 
   update usuarios
   set
-    email = coalesce(p_email, v_actual.email),
     dias_obligatorios = coalesce(p_dias_obligatorios, v_actual.dias_obligatorios),
     turno = coalesce(p_turno, v_actual.turno),
     clases_horarios = coalesce(p_clases_horarios, v_actual.clases_horarios)
@@ -830,8 +833,8 @@ begin
   -- Obtenemos el estatus del día de la fecha proporcionada en el calendario
   select *
   into v_es_laborable
-  from clases
-  where id = p_clase_id;
+  from calendario
+  where fecha = p_fecha;
 
   if not found or not coalesce(v_es_laborable, false) then
     raise exception 'La fecha proporcionada % no es un día laborable en el calendario', p_fecha;
@@ -844,8 +847,8 @@ begin
     estatus
   )
   select 
-    estudiante_id,
     u.id,
+    null,
     p_fecha,
     'falta'
   from usuarios u
@@ -864,6 +867,394 @@ $$;
 -- Se dan permisos para que los usuarios autenticados puedan ejecutar la función inicializar_asistencia_docentes
 grant execute on function inicializar_asistencia_docentes(date) to authenticated;
 
+
+
+-- Función para que un 'administrador' actualice los datos de un usuario en la tabla 'usuarios'
+create or replace function actualizar_usuario(
+  p_usuario_id uuid,
+  p_nombre varchar default null,
+  p_apellido_paterno varchar default null,
+  p_apellido_materno varchar default null,
+  p_numero_empleado varchar default null,
+  p_rol varchar default null,
+  p_dias_obligatorios text default null,
+  p_turno varchar default null,
+  p_area_division varchar default null
+)
+returns usuarios
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_actual usuarios%rowtype;
+  v_rol_nuevo varchar;
+  v_turno_nuevo varchar;
+  v_resultado usuarios%rowtype;
+begin
+  if auth.uid() is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if not coalesce(es_admin(), false) then
+    raise exception 'Solo el rol "administrador" puede modificar los usuarios';
+  end if;
+
+  select *
+  into v_actual
+  from usuarios
+  where id = p_usuario_id;
+
+  if not found then
+    raise exception 'Usuario no encontrado';
+  end if;
+
+  v_rol_nuevo := coalesce(nullif(trim(p_rol), ''), v_actual.rol);
+  if v_rol_nuevo not in ('administrador', 'profesor', 'ayudante_profesor', 'estudiante') then
+    raise exception 'Rol inválido: (%)', v_rol_nuevo;
+  end if;
+
+  v_turno_nuevo := coalesce(nullif(trim(p_turno), ''), v_actual.turno);
+  if v_turno_nuevo is not null and v_turno_nuevo not in ('matutino', 'vespertino', 'mixto') then
+    raise exception 'Turno inválido: (%)', v_turno_nuevo;
+  end if;
+
+  update usuarios
+  set nombre = coalesce(nullif(trim(p_nombre), ''), v_actual.nombre),
+      apellido_paterno = coalesce(nullif(trim(p_apellido_paterno), ''), v_actual.apellido_paterno),
+      apellido_materno = coalesce(nullif(trim(p_apellido_materno), ''), v_actual.apellido_materno),
+      numero_empleado = coalesce(nullif(trim(p_numero_empleado), ''), v_actual.numero_empleado),
+      rol = v_rol_nuevo,
+      dias_obligatorios = coalesce(nullif(trim(p_dias_obligatorios), ''), v_actual.dias_obligatorios),
+      turno = v_turno_nuevo,
+      area_division = coalesce(nullif(trim(p_area_division), ''), v_actual.area_division)
+  where id = p_usuario_id
+  returning *
+  into v_resultado;
+
+  return v_resultado;
+ 
+end;
+$$;
+
+-- Se dan permisos para que los usuarios autenticados puedan ejecutar la función actualizar_usuario
+grant execute on function actualizar_usuario(uuid, varchar, varchar, varchar, varchar, varchar, text, varchar, varchar) to authenticated;
+
+
+
+-- Función para consultar las asistencias propias con filtros de fecha, clase y estatus
+create or replace function consultar_asistencias_propias(
+  p_fecha_inicio date default null,
+  p_fecha_fin date default null,
+  p_clase_id uuid default null,
+  p_estatus varchar default null
+)
+returns table (
+  asistencia_id uuid,
+  usuario_id uuid,
+  clase_id uuid,
+  clase_clave varchar,
+  clase_nombre varchar,
+  fecha date,
+  estatus varchar,
+  observaciones text,
+  registro_en timestamptz
+)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_rol text := obtener_rol();
+begin
+  if auth.uid() is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if v_rol = 'administrador' then
+    return;
+  end if;
+
+  return query
+  select 
+    a.id as asistencia_id,
+    a.usuario_id,
+    a.clase_id,
+    c.clave as clase_clave,
+    c.nombre as clase_nombre,
+    a.fecha,
+    a.estatus,
+    a.observaciones,
+    a.registro_en
+  from asistencia a
+  left join clases c on c.id = a.clase_id
+  where a.usuario_id = v_uid
+    and (p_fecha_inicio is null or a.fecha >= p_fecha_inicio)
+    and (p_fecha_fin is null or a.fecha <= p_fecha_fin)
+    and (p_clase_id is null or a.clase_id = p_clase_id)
+    and (p_estatus is null or a.estatus = p_estatus)
+  order by a.fecha desc, a.registro_en desc;
+end;
+$$;
+
+-- Se dan permisos para que los usuarios autenticados puedan ejecutar la función consultar_asistencias_propias
+grant execute on function consultar_asistencias_propias(date, date, uuid, varchar) to authenticated;
+
+
+
+-- Función para consultar las asistencias de una clase con filtros de búsqueda
+create or replace function consultar_asistencias_clase(
+  p_fecha_inicio date default null,
+  p_fecha_fin date default null,
+  p_clase_id uuid default null,
+  p_estatus varchar default null,
+  p_busqueda text default null
+)
+returns table (
+  asistencia_id uuid,
+  usuario_id uuid,
+  nombre_completo text,
+  numero_empleado varchar,
+  rol varchar,
+  fecha date,
+  estatus varchar,
+  observaciones text,
+  registro_en timestamptz
+)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_rol text := obtener_rol();
+  v_es_admin boolean := es_admin();
+  v_autorizado boolean;
+  v_busqueda text := nullif(trim(p_busqueda), '');
+begin
+  if auth.uid() is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  select v_es_admin or 
+  (v_rol in ('profesor', 'ayudante_profesor')) and (c.profesor_id = v_uid or c.ayudante_profesor_id = v_uid)
+  into v_autorizado
+  from clases c
+  where c.id = p_clase_id;
+
+  if not found then 
+    raise exception 'No se encontró la clase proporcionada';
+  end if;
+
+  if not coalesce(v_autorizado, false) then
+    raise exception 'No está autorizado para consultar las asistencias de esta clase';
+  end if;
+
+  return query
+  select 
+    a.id as asistencia_id,
+    u.id as usuario_id,
+    trim(concat_ws(' ', u.nombre, u.apellido_paterno, u.apellido_materno)) as nombre_completo,
+    u.numero_empleado,
+    u.rol,
+    a.fecha,
+    a.estatus,
+    a.observaciones,
+    a.registro_en
+  from asistencia a
+  join usuarios u on u.id = a.usuario_id
+  where a.clase_id = p_clase_id
+    and (p_fecha_inicio is null or a.fecha >= p_fecha_inicio)
+    and (p_fecha_fin is null or a.fecha <= p_fecha_fin)
+    and (p_estatus is null or a.estatus = p_estatus)
+    and (
+      v_busqueda is null
+      or unaccent(u.nombre) ilike '%' || unaccent(v_busqueda) || '%'
+      or unaccent(coalesce(u.apellido_paterno, '')) ilike '%' || unaccent(v_busqueda) || '%'
+      or unaccent(coalesce(u.apellido_materno, '')) ilike '%' || unaccent(v_busqueda) || '%'
+      or u.numero_empleado ilike '%' || v_busqueda || '%'
+      or u.email ilike '%' || v_busqueda || '%'
+    )
+  order by a.fecha desc, nombre_completo asc;
+end;
+$$;
+
+-- Se dan permisos para que los usuarios autenticados puedan ejecutar la función consultar_asistencias_clase
+grant execute on function consultar_asistencias_clase(date, date, uuid, varchar, text) to authenticated;
+
+
+
+-- Función para consultar todas las asistencias
+create or replace function consultar_asistencias_admin(
+  p_fecha_inicio date default null,
+  p_fecha_fin date default null,
+  p_rol varchar default null,
+  p_area_division varchar default null,
+  p_estatus varchar default null,
+  p_busqueda text default null,
+  p_clase_id uuid default null,
+  p_solo_docente boolean default false,
+  p_solo_estudiante boolean default false
+)
+returns table (
+  asistencia_id uuid,
+  usuario_id uuid,
+  nombre_completo text,
+  numero_empleado varchar,
+  area_division varchar,
+  rol varchar,
+  clase_id uuid,
+  clase_clave varchar,
+  clase_nombre varchar,
+  fecha date,
+  estatus varchar,
+  observaciones text,
+  registro_en timestamptz,
+)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid := auth.uid();
+  v_busqueda text := nullif(trim(p_busqueda), '');
+begin
+  if auth.uid() is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if not coalesce(es_admin(), false) then
+    raise exception 'Solo el rol "administrador" puede realizar esta consulta';
+  end if;
+
+  if p_solo_docente and p_solo_estudiante then 
+    raise exception 'No se puede filtrar simultáneamente solo docentes y solo estudiantes';
+  end if;
+
+  return query
+  select 
+    a.id as asistencia_id,
+    u.id as usuario_id,
+    trim(concat_ws(' ', u.nombre, u.apellido_paterno, u.apellido_materno)) as nombre_completo,
+    u.numero_empleado,
+    u.rol,
+    u.area_division,
+    a.clase_id,
+    c.clave as clase_clave,
+    c.nombre as clase_nombre,
+    a.fecha,
+    a.estatus,
+    a.observaciones,
+    a.registro_en
+  from asistencia a
+  join usuarios u on u.id = a.usuario_id
+  left join clases c on c.id = a.clase_id
+  where (p_rol is null or p_rol = u.rol)
+    and (p_area_division is null or p_area_division = u.area_division)
+    and (p_fecha_inicio is null or a.fecha >= p_fecha_inicio)
+    and (p_fecha_fin is null or a.fecha <= p_fecha_fin)
+    and (p_estatus is null or a.estatus = p_estatus)
+    and (
+      (p_solo_docente and a.clase_id is null)
+      or (not p_solo_docente and (p_clase_id is null or p_clase_id = a.clase_id))
+    )
+    and (
+      (p_solo_estudiante and a.clase_id is not null)
+      or (not p_solo_estudiante and (p_clase_id is null or p_clase_id = a.clase_id))
+    )
+    and (
+      v_busqueda is null
+      or unaccent(u.nombre) ilike '%' || unaccent(v_busqueda) || '%'
+      or unaccent(coalesce(u.apellido_paterno, '')) ilike '%' || unaccent(v_busqueda) || '%'
+      or unaccent(coalesce(u.apellido_materno, '')) ilike '%' || unaccent(v_busqueda) || '%'
+      or u.numero_empleado ilike '%' || v_busqueda || '%'
+      or u.email ilike '%' || v_busqueda || '%'
+      or c.clave ilike '%' || v_busqueda || '%'
+      or c.nombre ilike '%' || v_busqueda || '%'
+    )
+  order by a.fecha desc, nombre_completo asc;
+end;
+$$;
+
+-- Se dan permisos para que los usuarios autenticados puedan ejecutar la función consultar_asistencias_admin
+grant execute on function consultar_asistencias_admin(date, date, varchar, varchar, varchar, text, uuid, boolean) to authenticated;
+
+
+
+-- Función para retornar los usuarios en estado crítico (faltas recurrentes)
+create or replace function consultar_usuarios_criticos(
+  p_margen_busqueda int default 30,
+  p_min_faltas int default 3,
+  p_rol varchar default null,
+  p_clase_id uuid default null
+)
+returns table(
+  usuario_id uuid,
+  nombre_completo text,
+  numero_empleado varchar,
+  rol varchar,
+  area_division varchar,
+  total_registros int,
+  porcentaje_asistencias numeric(5, 2),
+  faltas int,
+  porcentaje_faltas numeric(5, 2),
+  retardos int,
+  justificaciones int,
+  ultima_falta date
+)
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare 
+  v_uid uuid := auth.uid();
+  v_es_admin boolean := es_admin();
+  v_es_docente boolean := obtener_rol() in ('profesor', 'ayudante_profesor');
+  v_fecha_corte date := (now() at time zone 'America/Mexico_City')::date - p_margen_busqueda;
+begin
+  if auth.uid() is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  return query
+  select
+    u.id as usuario_id,
+    trim(concat_ws(' ', u.nombre, u.apellido_paterno, u.apellido_materno)) as nombre_completo,
+    u.numero_empleado,
+    u.rol,
+    u.area_division,
+    count(*) as total_registros,
+    round(100.0 * count(*) filter (where a.estatus in ('puntual', 'retardo', 'justificacion')) / nullif(count(*), 0), 2) as porcentaje_asistencias,
+    count(*) filter (where a.estatus = 'falta') as faltas,
+    round(100.0 * count(*) filter (where a.estatus = 'falta') / nullif(count(*), 0), 2) as porcentaje_faltas,
+    count(*) filter (where a.estatus = 'retardo') as retardos,
+    count(*) filter (where a.estatus = 'justificacion') as justificaciones,
+    max(a.fecha) filter (where a.estatus = 'falta') as ultima_falta
+  from asistencia a
+  join usuarios u on u.id = a.usuario_id
+  where a.fecha >= v_fecha_corte
+    and (p_rol is null or p_rol = u.rol)
+    and (p_clase_id is null or p_clase_id = a.clase_id)
+    and (
+      v_es_admin
+      or (v_es_docente and exists (
+        select 1
+        from clases c
+        where (c.profesor_id = v_uid or c.ayudante_profesor_id = v_uid)
+          and c.id = a.clase_id
+      ))
+      or (v_uid = u.id)
+    )
+  group by u.id, u.nombre, u.apellido_paterno, u.apellido_materno, u.numero_empleado, u.rol, u.area_division
+  having count(*) filter (where a.estatus = 'falta') >= greatest(p_min_faltas, 1)
+  order by faltas desc, ultima_falta desc, nombre_completo asc;
+end;
+$$;
+
+-- Se dan permisos para que los usuarios autenticados puedan ejecutar la función consultar_usuarios_criticos
+grant execute on function consultar_usuarios_criticos(int, int, varchar, uuid) to authenticated;
 
 
 -- ------------------------------------------------------------------------------------------------------------------------------------------
@@ -933,6 +1324,8 @@ $$;
 -- trg_before_update_calendario: Trigger que da permisos de modificación para la tabla 'calendario' antes de que se realice un UPDATE, asegurando que solo los campos permitidos puedan ser modificados según el rol del usuario.
 -- trg_before_update_clases: Trigger que da permisos de modificación para la tabla 'clases' antes de que se realice un UPDATE, asegurando que solo los campos permitidos puedan ser modificados según el rol del usuario.
 -- trg_before_update_asistencia: Trigger que da permisos de modificación para la tabla 'asistencia' antes de que se realice un UPDATE, asegurando que solo los campos permitidos puedan ser modificados según el rol del usuario.
+-- trg_handle_new_auth_user: Trigger que crea un nuevo registro en la tabla 'usuarios' cada vez que se inserta un nuevo usuario en 'auth.users'.
+-- trg_handle_update_auth_user_email: Trigger que actualiza el email en la tabla 'usuarios' cuando este cambia en 'auth.users'.
 
 -- Función trigger que va a disparar 'sincronizar_horario_usuario' cada vez que alguno de los campos interesados en clases se actualiza
 create or replace function trg_sincronizar_horarios_clase()
@@ -1001,8 +1394,13 @@ declare
 begin
   -- No se debe poder cambiar id ni creado_en
   if new.id is distinct from old.id
-     or new.creado_en is distinct from old.creado_en then
+    or new.creado_en is distinct from old.creado_en then
     raise exception 'No es posible modificar id ni creado_en para la tabla usuarios';
+  end if;
+
+  -- El email no se puede alterar directamente desde una sesión de usuario, debe actualizarse a través del trigger que sincroniza con 'auth.users'
+  if auth.uid() is not null and new.email is distinct from old.email then
+    raise exception 'El email no puede ser modificado directamente, debe actualizarse a través de Supabase Auth';
   end if;
 
   -- Si no es administrador, no puede alterar nombre, apellidos, rol ni area_division
@@ -1251,8 +1649,116 @@ begin
 end;
 $$;
 
+drop trigger if exists trg_asistencia_before_update on asistencia;
+
+
 -- Creamos el trigger para que acceda a asistencia
 create trigger trg_asistencia_before_update
 before update on asistencia
 for each row
 execute function trg_before_update_asistencia();
+
+
+
+-- Función trigger que crea un nuevo usuario en la tabla 'usuarios' por cada usuario autenticado
+create or replace function trg_handle_new_auth_user()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_app_meta jsonb := coalesce(new.raw_app_meta_data, '{}'::jsonb);
+  v_user_meta jsonb := coalesce(new.raw_user_meta_data, '{}'::jsonb);
+  v_rol text := coalesce(nullif(trim(v_app_meta->>'rol'), ''), 'estudiante');
+  v_nombre text := coalesce(
+    nullif(trim(v_user_meta->>'nombre'), ''),
+    nullif(trim(v_app_meta->>'nombre'), ''),
+    split_part(coalesce(new.email, 'usuario'), '@', 1)
+  );
+  v_numero_empleado text := coalesce(
+    nullif(trim(v_app_meta->>'numero_empleado'), ''), 
+    'TMP-' || upper(left(replace(new.id::text, '-', ''), 10))
+  );
+  v_area_division text := coalesce(
+    nullif(trim(v_app_meta->>'area_division'), ''),
+    'Por Asignar'
+  );
+  v_turno text := coalesce(
+    nullif(trim(v_app_meta->>'turno'), ''),
+    nullif(trim(v_user_meta->>'turno'), '')
+  );
+begin
+  if v_rol not in ('estudiante', 'profesor', 'ayudante_profesor', 'administrador') then
+    v_rol := 'estudiante';
+  end if;
+
+  if v_turno not in ('matutino', 'vespertino', 'mixto') then
+    v_turno := null;
+  end if;
+
+  insert into usuarios (
+    id,
+    nombre,
+    apellido_paterno,
+    apellido_materno,
+    numero_empleado,
+    email,
+    rol,
+    dias_obligatorios,
+    turno,
+    area_division,
+  clases_horarios
+  )
+  values (
+    new.id,
+    left(v_nombre, 50),
+    left(nullif(trim(coalesce(v_app_meta->>'apellido_paterno', v_user_meta->>'apellido_paterno')), ''), 50),
+    left(nullif(trim(coalesce(v_app_meta->>'apellido_materno', v_user_meta->>'apellido_materno')), ''), 50),
+    left(v_numero_empleado, 50),
+    left(coalesce(new.email, ''), 75),
+    v_rol,
+    null,
+    v_turno,
+    left(v_area_division, 100),
+    null
+  )
+  on conflict (id) do nothing;
+  return new;
+end;
+$$;
+
+drop trigger if exists trg_auth_user_created on auth.users;
+
+-- Creamos el trigger para que cree un nuevo usuario en la tabla 'usuarios' por cada usuario autenticado
+create trigger trg_auth_user_created
+after insert on auth.users
+for each row
+execute function trg_handle_new_auth_user();
+
+
+
+-- Función trigger para actualizar el email en usuarios cuando este cambia en auth.users
+create or replace function trg_handle_update_auth_user_email()
+returns trigger
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+  if new.email is distinct from old.email then
+    update usuarios
+    set email = left(coalesce(new.email, ''), 75)
+    where id = new.id;
+  end if;
+  return new;
+end;
+$$;
+
+-- Creamos el trigger para que actualice el email en la tabla 'usuarios' cuando este cambie en auth.users
+drop trigger if exists trg_auth_user_email_updated on auth.users;
+
+create trigger trg_auth_user_email_updated
+after update on auth.users
+for each row
+execute function trg_handle_update_auth_user_email();

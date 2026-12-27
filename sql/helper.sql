@@ -1,3 +1,6 @@
+-- Creamos la extensión ed unaccent para poder utilizar la función unaccent en las consultas
+create extension if not exists unaccent schema public;
+
 -- Función simplificada para verificar rol 'administrador'
 create or replace function es_admin()
 returns boolean
