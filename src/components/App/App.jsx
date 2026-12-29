@@ -1,116 +1,80 @@
-import { useState } from 'react'
+// Importes y Dependencias
+import { useEffect } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { supabase } from '../../lib/supabaseClient';
 
-function App() {
-  const [count, setCount] = useState(0)
+// Contante de tiempo antes de cierre de sesión automático por inactividad
+const AUTO_LOGOUT_TIME = 10 * 60 * 1000; // 10 minutos en milisegundos
+
+// Constante donde se guarda la marca del tiempo de la última actividad del usuario
+const LAST_ACTIVITY_STORAGE = 'last_user_activity';
+
+const App = () => {
+  const navigate = useNavigate();
+  
+  // Usamos un Effect para manejar el cierre de sesión automático por inactividad
+  useEffect(() => {
+    let ultimaEstampa = 0;
+
+    // Función para registrar la actividad del usuario en el almacenamiento local
+    const registrarActividad = () => {
+      const ahora = Date.now();
+      // Cada 2 segundos se actualiza la marca de la última actividad
+      if (ahora - ultimaEstampa > 2000) {
+        ultimaEstampa = ahora;
+        localStorage.setItem(LAST_ACTIVITY_STORAGE, ahora.toString());
+      }
+    };
+
+    // Función para comprobar la inactividad del usuario y cerrar sesión si es necesario
+    const comprobarInactividad = async () => {
+      const ultimaActividad = parseInt(localStorage.getItem(LAST_ACTIVITY_STORAGE) || '0', 10);
+
+      if (!ultimaActividad) {
+        registrarActividad();
+        return;
+      }
+
+      if (Date.now() - ultimaActividad > AUTO_LOGOUT_TIME) {
+        localStorage.removeItem(LAST_ACTIVITY_STORAGE);
+
+        const { data: { user } } = await supabase.auth.getUser();
+        if (user) {
+          await supabase.auth.signOut();
+          navigate('/login');
+        }
+      }
+    };
+
+    // Array de eventos que indican actividad del usuario y que deben reiniciar el temporizador de inactividad
+    const eventosActividad = ['mousedown', 'mousemove', 'keydown', 'scroll', 'touchstart'];
+    eventosActividad.forEach(evento => document.addEventListener(evento, registrarActividad));
+
+    // Escuchamos cambios en el almacenamiento local para detectar cierre de sesión desde otra pestaña
+    window.addEventListener('storage', (e) => {
+      if (e.key === LAST_ACTIVITY_STORAGE && e.newValue === null) {
+        navigate('/login');
+      }
+    });
+
+    // Comprobamos la inactividad del usuario al montar el componente y establecemos un intervalo para seguir comprobándola periódicamente
+    comprobarInactividad();
+    const intervalo = setInterval(comprobarInactividad, 2000);
+
+    // Limpiamos los recursos cuando el componente se desmonta: eliminamos los listeners y el intervalo de comprobación de inactividad
+    return () => {
+      eventosActividad.forEach(evento => document.removeEventListener(evento, registrarActividad));
+      window.removeEventListener('storage', (e) => {
+        if (e.key === LAST_ACTIVITY_STORAGE && e.newValue === null) {
+          navigate('/login');
+        }
+      });
+      clearInterval(intervalo);
+    };
+  }, [navigate]);
 
   return (
     <>
-      <section id="center">
-        <div className="hero">
-          <img src={heroImg} className="base" width="170" height="179" alt="" />
-          <img src={reactLogo} className="framework" alt="React logo" />
-          <img src={viteLogo} className="vite" alt="Vite logo" />
-        </div>
-        <div>
-          <h1>Get started</h1>
-          <p>
-            Edit <code>src/App.jsx</code> and save to test <code>HMR</code>
-          </p>
-        </div>
-        <button
-          type="button"
-          className="counter"
-          onClick={() => setCount((count) => count + 1)}
-        >
-          Count is {count}
-        </button>
-      </section>
-
-      <div className="ticks"></div>
-
-      <section id="next-steps">
-        <div id="docs">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#documentation-icon"></use>
-          </svg>
-          <h2>Documentation</h2>
-          <p>Your questions, answered</p>
-          <ul>
-            <li>
-              <a href="https://vite.dev/" target="_blank">
-                <img className="logo" src={viteLogo} alt="" />
-                Explore Vite
-              </a>
-            </li>
-            <li>
-              <a href="https://react.dev/" target="_blank">
-                <img className="button-icon" src={reactLogo} alt="" />
-                Learn more
-              </a>
-            </li>
-          </ul>
-        </div>
-        <div id="social">
-          <svg className="icon" role="presentation" aria-hidden="true">
-            <use href="/icons.svg#social-icon"></use>
-          </svg>
-          <h2>Connect with us</h2>
-          <p>Join the Vite community</p>
-          <ul>
-            <li>
-              <a href="https://github.com/vitejs/vite" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#github-icon"></use>
-                </svg>
-                GitHub
-              </a>
-            </li>
-            <li>
-              <a href="https://chat.vite.dev/" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#discord-icon"></use>
-                </svg>
-                Discord
-              </a>
-            </li>
-            <li>
-              <a href="https://x.com/vite_js" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#x-icon"></use>
-                </svg>
-                X.com
-              </a>
-            </li>
-            <li>
-              <a href="https://bsky.app/profile/vite.dev" target="_blank">
-                <svg
-                  className="button-icon"
-                  role="presentation"
-                  aria-hidden="true"
-                >
-                  <use href="/icons.svg#bluesky-icon"></use>
-                </svg>
-                Bluesky
-              </a>
-            </li>
-          </ul>
-        </div>
-      </section>
-
-      <div className="ticks"></div>
-      <section id="spacer"></section>
     </>
   )
 }
