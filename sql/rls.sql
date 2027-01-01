@@ -10,6 +10,9 @@ revoke insert, update, delete on calendario from anon, authenticated;
 revoke insert, update, delete on clases from anon, authenticated;
 revoke insert, update, delete on asistencia from anon, authenticated;
 
+-- Damos permiso de lectura a los usuarios autenticados para todas las tablas mediante las políticas definidas
+grant select on usuarios, calendario, clases, asistencia to authenticated;
+
 -- ----------------------------------------------------------------------------------
 -- USUARIOS
 -- ----------------------------------------------------------------------------------

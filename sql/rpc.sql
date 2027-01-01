@@ -15,7 +15,8 @@
 -- actualizar_clase: Permite a un administrador actualizar los detalles de una clase específica, incluyendo profesor, ayudante y estudiantes.
 -- crear_dias_calendario: Permite a un administrador crear los días del calendario académico dentro de un rango dado.
 -- modificar_dia_calendario: Permite a un administrador modificar un día específico del calendario académico.
--- inicializar_asistencia_docentes: Permite al administrador o a un cron diario inicializar la asistencia de los docentes para un día específico del calendario académico.
+-- inicializar_asistencia_docentes: Permite a un cron diario inicializar la asistencia de los docentes para un día específico del calendario académico.
+-- inicializar_asistencia_docentes_admin: Permite al administrador inicializar la asistencia de los docentes para un día específico del calendario académico.
 -- actualizar_usuario: Permite a un administrador actualizar los detalles de un usuario específico, incluyendo nombre, apellidos, número de empleado, rol, días obligatorios, turno y área/división.
 -- consultar_asistencias_propias: Permite a un usuario autenticado consultar sus propias asistencias dentro de un rango de fechas, con opción de buscar por estatus y clase.
 -- resumen_asistencias_propias: Permite a un usuario autenticado obtener un resumen de sus asistencias dentro de un rango de fechas, con opción de búsqueda por clase y estatus.
@@ -28,11 +29,7 @@
 
 
 -- Función para actualizar su propio perfil
-create or replace function actualizar_perfil_usuario_propio(
-  p_dias_obligatorios varchar default null,
-  p_turno text default null,
-  p_clases_horarios text default null
-)
+create or replace function actualizar_perfil_usuario_propio(p_turno text default null)
 returns usuarios
 language plpgsql
 security definer
@@ -73,7 +70,7 @@ end;
 $$;
 
 -- Se dan permisos para que los usuarios autenticados puedan ejecutar la función actualizar_perfil_usuario_propio
-grant execute on function actualizar_perfil_usuario_propio(varchar, text, text) to authenticated;
+grant execute on function actualizar_perfil_usuario_propio(text) to authenticated;
 
 
 
@@ -131,7 +128,6 @@ grant execute on function actualizar_clase_profesor(uuid, uuid, uuid, uuid[]) to
 -- Función para acualizar el estatus de la asistencia
 create or replace function actualizar_estatus_asistencia_propia(
   p_asistencia_id uuid,
-  p_estatus varchar
 )
 returns asistencia
 language plpgsql
@@ -140,37 +136,88 @@ set search_path = public
 as $$
 declare
   v_uid uuid = auth.uid();
+  v_now_cdmx timestamp = now() at time zone 'America/Mexico_City';
+  v_fecha_actual date = v_now_cdmx::date;
+  v_hora_actual time = v_now_cdmx::time;
+  v_asistencia asistencia%rowtype;
+  v_clase clases%rowtype;
+  v_estatus_obtenido varchar;
   v_resultado asistencia%rowtype;
 begin
   if v_uid is null then
     raise exception 'Usuario no autenticado';
   end if;
 
-  if p_estatus not in ('puntual', 'retardo') then
-    raise exception 'Estatus de asistencia no válido, tiene que estar entre "puntual" o "retardo"';
-  end if;
-
-  update asistencia
-  set estatus = p_estatus
+  select *
+  into v_asistencia
+  from asistencia
   where id = p_asistencia_id
-    and usuario_id = v_uid
-  returning * into v_resultado;
+    and usuario_id = v_uid;
 
   if not found then
     raise exception 'Registro de asistencia no encontrado o no te pertenece';
   end if;
 
+  if v_asistencia.fecha <> v_fecha_actual then
+    raise exception 'No se puede actualizar la asistencia de un día diferente al actual';
+  end if;
+
+  if v_asistencia.estatus <> 'falta' then
+    raise exception 'Esta asistencia ya se encuentra registrada con un estatus "%"',
+      v_asistencia.estatus;
+  end if;
+
+  if v_asistencia.clase_id is not null then
+    -- Asistencias de alumnos (se verifica que la clase exista y se determina el estatus según la hora de llegada)
+    select *
+    into v_clase
+    from clases
+    where id = v_asistencia.clase_id;
+
+    if not found then
+      raise exception 'Clase asociada a la asistencia no encontrada';
+    end if;
+
+    if v_hora_actual < v_clase.hora_inicio or v_hora_actual > v_clase.hora_fin then
+      raise exception 'No se puede actualizar la asistencia fuera del horario de la clase';
+    end if;
+
+    if v_hora_actual <= v_clase.hora_inicio + interval '15 minutes' then
+      v_estatus_obtenido := 'puntual';
+    else
+      v_estatus_obtenido := 'retardo';
+    end if;
+
+  else
+    -- Asistencias docentes (puedan marcar su asistencia dentro del horario permitido) 
+    if v_hora_actual < time '6:00:00' or v_hora_actual > time '22:00:00' then
+      raise exception 'No se puede actualizar la asistencia fuera del horario permitido';
+    end if;
+
+    v_estatus_obtenido := 'puntual';
+  end if;
+
+  -- Actualizar el estatus de la asistencia con el estatus obtenido
+  update asistencia
+  set estatus = v_estatus_obtenido
+  where id = v_asistencia.id
+    and usuario_id = v_uid
+  returning * into v_resultado;
+
   return v_resultado;
 end;
 $$;
 
+-- Revocamos la versión anterior de la función actualizar_estatus_asistencia_propia si existiera
+revoke all on function actualizar_estatus_asistencia_propia(uuid, varchar) from public, anon, authenticated;
+
 -- Se dan permisos para que los usuarios autenticados puedan ejecutar la función actualizar_estatus_asistencia_propia
-grant execute on function actualizar_estatus_asistencia_propia(uuid, varchar) to authenticated;
+grant execute on function actualizar_estatus_asistencia_propia(uuid) to authenticated;
 
 
 
 -- Función para que 'profesor' y 'ayudante_profesor' puedan modificar el estatus y las observaciones de las asistencias de sus clases
-create or replace function actualizar_asistencia_docente_ayudante(
+create or replace function actualizar_asistencia_docente(
   p_asistencia_id uuid,
   p_estatus varchar,
   p_observaciones text
@@ -218,8 +265,66 @@ begin
 end;
 $$;
 
--- Se dan permisos para que los usuarios autenticados puedan ejecutar la función actualizar_asistencia_docente_ayudante
-grant execute on function actualizar_asistencia_docente_ayudante(uuid, varchar, text) to authenticated;
+-- Se dan permisos para que los usuarios autenticados puedan ejecutar la función actualizar_asistencia_docente
+grant execute on function actualizar_asistencia_docente(uuid, varchar, text) to authenticated;
+
+
+
+-- Función para que el administrador actualice el estatus de asistencia de los docentes
+create or replace function actualizar_asistencia_administrador(
+  p_asistencia_id uuid,
+  p_estatus varchar,
+  p_observaciones text,
+  p_eliminar_observaciones boolean default false
+)
+returns asistencia
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v_uid uuid = auth.uid();
+  v_actual asistencia%rowtype;
+  v_resultado asistencia%rowtype;
+begin
+  if v_uid is null then
+    raise exception 'Usuario no autenticado';
+  end if;
+
+  if not coalesce(es_admin(), false) then
+    raise exception 'No tienes permisos de administrador';
+  end if;
+
+  if p_estatus not in ('puntual', 'retardo', 'falta', 'justificacion') then
+    raise exception 'Estatus de asistencia no válido, tiene que estar entre "puntual", "retardo", "falta" o "justificacion"';
+  end if;
+
+  select *
+  into v_actual
+  from asistencia
+  where id = p_asistencia_id;
+
+  if not found then
+    raise exception 'Asistencia no encontrada';
+  end if;
+
+  update asistencia
+  set
+    estatus = p_estatus,
+    observaciones = case when p_eliminar_observaciones then null else p_observaciones end
+  where id = p_asistencia_id
+  returning * into v_resultado;
+
+  if not found then
+    raise exception 'Error al actualizar la asistencia';
+  end if;
+
+  return v_resultado;
+end;
+$$;
+
+-- Se dan permisos para que los usuarios autenticados puedan ejecutar la función actualizar_asistencia_administrador
+grant execute on function actualizar_asistencia_administrador(uuid, varchar, text, boolean) to authenticated;
 
 
 
@@ -341,7 +446,7 @@ grant execute on function dar_de_baja_clase_ayudante(uuid) to authenticated;
 
 
 -- Función para que un 'profesor' abra la inicialice la lista de la clase
-create or replace function inicializar_lista_clase(p_clase_id uuid, p_fecha date default (now() at time zone 'America/Mexico_City')::date)
+create or replace function inicializar_lista_clase(p_clase_id uuid)
 returns setof asistencia
 language plpgsql
 security definer
@@ -354,6 +459,7 @@ declare
   v_clase clases%rowtype;
   v_es_laborable boolean;
   v_now_cdmx timestamp := now() at time zone 'America/Mexico_City';
+  v_fecha_cdmx date := v_now_cdmx::date;
   v_hora_cdmx time := v_now_cdmx::time;
   v_dia text;
   v_dia_coincide boolean;
@@ -388,44 +494,42 @@ begin
   -- Verificamos que la fecha sea de un día laborable
   select es_laborable into v_es_laborable
   from calendario
-  where fecha = p_fecha;
+  where fecha = v_fecha_cdmx;
 
   if not found or not coalesce(v_es_laborable, false) then
-    raise exception 'La fecha proporcionada % no es un día laborable', p_fecha;
+    raise exception 'La fecha proporcionada % no es un día laborable', v_fecha_cdmx;
   end if;
 
   -- Convertimos la fecha proporcionada a día de la semana
-  v_dia := case extract(isodow from p_fecha)
-    when 1 then 'lun'
-    when 2 then 'mar'
-    when 3 then 'mie'
-    when 4 then 'jue'
-    when 5 then 'vie'
-    when 6 then 'sab'
-    when 7 then 'dom'
+  v_dia := case extract(isodow from v_fecha_cdmx)
+    when 1 then 'Lun'
+    when 2 then 'Mar'
+    when 3 then 'Mie'
+    when 4 then 'Jue'
+    when 5 then 'Vie'
+    when 6 then 'Sab'
+    when 7 then 'Dom'
   end;
 
   -- Verificamos que la fecha proporcionada corresponda a uno de los días de clase establecidos para la clase
   select exists (
     select 1
-    from unnest(string_to_array(v_clase.dias_clase, ',')) as dia
-    where replace(lower(trim(dia)), 'é', 'e') like (v_dia || '%')
+    from unnest(string_to_array(normalizar_dias_clase(v_clase.dias_clase), ',')) as dia
+    where dia = v_dia
   )
   into v_dia_coincide;
 
   if not coalesce(v_dia_coincide, false) then
-    raise exception 'La fecha proporcionada % no coincide con los días de clase %', p_fecha, v_clase.dias_clase;
+    raise exception 'La fecha actual % no coincide con los días de clase %', v_fecha_cdmx, v_clase.dias_clase;
   end if;
 
   -- Checamos si la ventana horaria de la clase coincide con la hora
-  if p_fecha = v_now_cdmx::date then
-    if v_hora_cdmx < v_clase.hora_inicio - v_margen
-    or v_hora_cdmx > v_clase.hora_final then
-      raise exception 'La hora proporcionada % no coincide con la ventana horaria de la clase (% - %)', v_hora_cdmx, v_clase.hora_inicio, v_clase.hora_final;
-    end if;
+  if v_hora_cdmx < (v_clase.hora_inicio - v_margen)
+  or v_hora_cdmx > v_clase.hora_final then
+    raise exception 'La hora proporcionada % no coincide con la ventana horaria de la clase (% - %)', v_hora_cdmx, v_clase.hora_inicio, v_clase.hora_final;
   end if;
 
-  -- Se Verifica que existan estudiantes para la clase
+  -- Se verifica que existan estudiantes para la clase
   if coalesce(array_length(v_clase.estudiantes_ids, 1), 0) = 0 then
     raise exception 'No existen estudiantes inscritos para la clase % para iniciar la lista', v_clase.id;
   end if;
@@ -440,7 +544,7 @@ begin
     select 
     estudiante_id,
     v_clase.id,
-    p_fecha,
+    v_fecha_cdmx,
     'falta'
     from unnest(v_clase.estudiantes_ids) as estudiante_id
     on conflict (usuario_id, clase_id, fecha) do nothing;
@@ -450,13 +554,13 @@ begin
     select *
     from asistencia
     where clase_id = v_clase.id
-      and fecha = p_fecha
+      and fecha = v_fecha_cdmx
     order by registro_en asc;
 end;
 $$;
 
 -- Se dan permisos para que los usuarios autenticados puedan ejecutar la función inicializar_lista_clase
-grant execute on function inicializar_lista_clase(uuid, date) to authenticated;
+grant execute on function inicializar_lista_clase(uuid) to authenticated;
 
 
 
@@ -524,7 +628,7 @@ begin
     p_ayudante_profesor_id,
     p_clave,
     p_nombre,
-    trim(p_dias_clase),
+    normalizar_dias_clase(p_dias_clase),
     p_hora_inicio,
     p_hora_final,
     '{}'
@@ -817,7 +921,7 @@ grant execute on function modificar_dia_calendario(date, text) to authenticated;
 
 
 
--- Función para que un 'administrador' abra la inicialice la lista para personal ('profesor' y 'ayudante_profesor') para un dado día
+-- Función para que el cron diario en Supabase inicialice la lista para personal ('profesor' y 'ayudante_profesor') para un dado día
 create or replace function inicializar_asistencia_docentes(p_fecha date default (now() at time zone 'America/Mexico_City')::date)
 returns setof asistencia
 language plpgsql
@@ -825,14 +929,8 @@ security definer
 set search_path = public
 as $$
 declare
-  v_uid uuid := auth.uid();
   v_es_laborable boolean;
 begin
-
-  -- Solo los usuarios con rol "administrador" o por medio de un cron diario en supabase se puede inicializar la lista de asistencia para los docentes
-  if v_uid is not null and not coalesce(es_admin(), false) then
-    raise exception 'Solo el rol "administrador" puede inicializar la lista de asistencia para los docentes';
-  end if;
 
   -- Obtenemos el estatus del día de la fecha proporcionada en el calendario
   select es_laborable
@@ -868,8 +966,33 @@ begin
 end;
 $$;
 
--- Se dan permisos para que los usuarios autenticados puedan ejecutar la función inicializar_asistencia_docentes
-grant execute on function inicializar_asistencia_docentes(date) to authenticated;
+-- Se revocan los permisos para que los usuarios autenticados puedan ejecutar la función inicializar_asistencia_docentes
+revoke all on function inicializar_asistencia_docentes(date) from public, anon, authenticated;
+
+
+
+-- Función para que un 'administrador' abra la inicialice la lista para personal ('profesor' y 'ayudante_profesor') para un dado día
+create or replace function inicializar_asistencia_docentes_admin(p_fecha date default (now() at time zone 'America/Mexico_City')::date)
+returns setof asistencia
+language plpgsql
+security definer
+set search_path = public
+as $$
+begin
+
+  -- Solo los usuarios con rol "administrador" o por medio de un cron diario en supabase se puede inicializar la lista de asistencia para los docentes
+  if auth.uid() is not null and not coalesce(es_admin(), false) then
+    raise exception 'Solo el rol "administrador" puede inicializar la lista de asistencia para los docentes';
+  end if;
+
+  return query
+  select *
+    from inicializar_asistencia_docentes(p_fecha);
+end;
+$$;
+
+-- Se dan permisos para que los usuarios autenticados puedan ejecutar la función inicializar_asistencia_docentes_admin
+grant execute on function inicializar_asistencia_docentes_admin(date) to authenticated;
 
 
 
@@ -1713,11 +1836,10 @@ begin
     return new;
   end if;
 
-  -- Restricciones Profesor (puede darse de baja y modificar estudiantes_ids)
+  -- Restricciones Profesor (puede darse de baja, asignar un ayudante y modificar estudiantes_ids)
   if v_rol = 'profesor' and old.profesor_id = v_uid then
     if new.nombre is distinct from old.nombre
     or new.clave is distinct from old.clave
-    or new.ayudante_profesor_id is distinct from old.ayudante_profesor_id
     or new.dias_clase is distinct from old.dias_clase
     or new.hora_inicio is distinct from old.hora_inicio
     or new.hora_final is distinct from old.hora_final then
@@ -1744,7 +1866,7 @@ begin
       raise exception 'El rol "ayudante_profesor" solo puede darse de baja';
     end if;
 
-    -- Solo puede darse de baja mas no asignar un nuevo profesor
+    -- Solo puede darse de baja mas no asignar un nuevo ayudante para el profesor
     if new.ayudante_profesor_id is distinct from old.ayudante_profesor_id and new.ayudante_profesor_id is not null then
       raise exception 'El rol "ayudante_profesor" solo puede darse de baja mas no asignar a un nuevo ayudante para el profesor';
     end if;
